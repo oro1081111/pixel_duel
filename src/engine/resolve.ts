@@ -164,6 +164,29 @@ export type DamageResult = {
     defeated: boolean;
 };
 
+export function lethalContractArea(p: PlayerState) {
+    return p.hp < 4 ? -1 : p.activeAreaEffects.findIndex((_, i) => getEffectiveEffectId(p, i) === 'contract');
+}
+
+export function incomingDamage(opp: PlayerState, defense: number, log: LogFn = NO_LOG) {
+    let totalDamage = 0;
+    // 防禦是逐次扣減，不是扣總量 —— 面對 2 防禦時 2+2+2 全被擋下，單一個 6 則進 4 點
+    opp.attackQueue.forEach((hits, i) => {
+        hits.forEach(atk => {
+            const dmg = Math.max(0, atk - defense);
+            totalDamage += dmg;
+            if (dmg > 0 && log !== NO_LOG) log(`區域 ${i + 1} 攻擊 ${atk}: 造成 ${dmg} 傷害`);
+        });
+    });
+    opp.piercingQueue.forEach((hits, i) => {
+        hits.forEach(atk => {
+            totalDamage += atk;
+            if (log !== NO_LOG) log(`區域 ${i + 1} 突擊 ${atk}: 造成 ${atk} 點穿透物理傷害`);
+        });
+    });
+    return totalDamage;
+}
+
 /*
  * 傷害階段：結算對手上一回合排入 attackQueue / piercingQueue 的攻擊。
  * 會清空對手的攻擊佇列，並回傳結果讓呼叫端決定勝負與提示文字。
@@ -173,7 +196,6 @@ export function resolveDamagePhase(
     opp: PlayerState,
     log: LogFn = NO_LOG,
 ): DamageResult {
-    const hpBeforeDamage = p.hp;
     p.contractTriggeredAreaIdx = -1;
 
     // 反噬之盾：擋下對手「所有」普通攻擊才會觸發（一次都沒被打穿）
@@ -195,33 +217,16 @@ export function resolveDamagePhase(
         }
     }
 
-    let totalDamage = 0;
-    // 防禦是逐次扣減，不是扣總量 —— 面對 2 防禦時 2+2+2 全被擋下，單一個 6 則進 4 點
-    opp.attackQueue.forEach((hits, i) => {
-        hits.forEach(atk => {
-            const dmg = Math.max(0, atk - p.defense);
-            totalDamage += dmg;
-            if (dmg > 0) log(`區域 ${i + 1} 攻擊 ${atk}: 造成 ${dmg} 傷害`);
-        });
-    });
-    opp.piercingQueue.forEach((hits, i) => {
-        hits.forEach(atk => {
-            totalDamage += atk;
-            log(`區域 ${i + 1} 突擊 ${atk}: 造成 ${atk} 點穿透物理傷害`);
-        });
-    });
-
+    const totalDamage = incomingDamage(opp, p.defense, log);
+    const contractIdx = totalDamage >= p.hp ? lethalContractArea(p) : -1;
     p.hp -= totalDamage;
     log(totalDamage === 0 ? '完美防禦！未受到任何傷害' : `本輪承受總傷害: ${totalDamage}, 剩餘 HP: ${p.hp}`);
 
     // 不滅契約：受致命傷前生命 >= 4 才保得住
-    if (p.hp <= 0 && hpBeforeDamage >= 4) {
-        const contractIdx = p.activeAreaEffects.findIndex((_, i) => getEffectiveEffectId(p, i) === 'contract');
-        if (contractIdx !== -1) {
-            p.hp = 1;
-            p.contractTriggeredAreaIdx = contractIdx;
-            log('[效果] 契約觸發！受到致命傷但生命曾 >= 4，保存生命點數為 1');
-        }
+    if (contractIdx !== -1) {
+        p.hp = 1;
+        p.contractTriggeredAreaIdx = contractIdx;
+        log('[效果] 契約觸發！受到致命傷但生命曾 >= 4，保存生命點數為 1');
     }
 
     /*

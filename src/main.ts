@@ -1586,6 +1586,14 @@ async function banditPickTarget<T>(
     );
 }
 
+async function chooseUiHitTarget(effect: import('./sim/game').HitEffect, source: number, targets: import('./sim/game').AttackTarget[]) {
+    if (aiLevel === 'expert') {
+        const engine = await loadAiEngine();
+        if (engine) return makeAiSandbox(engine).chooseHitTarget(effect, source, targets);
+    }
+    return aiLevel === 'normal' ? chooseNormalAttackTarget(targets) : chooseHighestAttackTarget(targets);
+}
+
 async function aiResolveSelectionModesStep() {
     if (S.luckySelectionMode && S.diceResults.length > 0) {
         const dice = S.diceResults.map((_, i) => i);
@@ -1601,10 +1609,7 @@ async function aiResolveSelectionModesStep() {
         const src = S.fateSourceAreaIdx;
         const chosen = (await banditPickTarget(
             (await loadAiEngine())?.enumerateDiceSubsets(S.diceResults.length) ?? [],
-            (clone, subset) => {
-                applyFate(clone.currentPlayerPublic(), src, clone.diceResults, subset);
-                clone.handleJudgingPublic();
-            },
+            (clone, subset) => clone.applyFateTarget(src, subset),
             // 命運的候選有幾十個，平均分預算會薄到只剩雜訊，改用淘汰階梯
             (await loadAiEngine())?.fateLadder,
         )) ?? (aiLevel === 'normal' ? chooseNormalFateDiceIndices() : chooseAdeptFateDiceIndices());
@@ -1619,8 +1624,8 @@ async function aiResolveSelectionModesStep() {
     if (S.evasionSelectionMode) {
         const targets = listOpponentDodgeTargets();
         if (targets.length > 0) {
-            const t = aiLevel === 'normal' ? chooseNormalAttackTarget(targets) : chooseHighestAttackTarget(targets);
-            logAi(`${getAiName()} 閃避：優先無視最高攻擊 ${t.val}`);
+            const t = await chooseUiHitTarget('dodge', S.evasionSourceAreaIdx, targets);
+            logAi(`${getAiName()} 閃避：無視攻擊 ${t.val}`);
             await sleep(randInt(280, 500));
             targetEvasion(t.areaIdx, t.hitIdx);
             return true;
@@ -1652,9 +1657,8 @@ async function aiResolveSelectionModesStep() {
     if (S.frostSelectionMode && S.diceResults.length > 0) {
         const src = S.frostSourceAreaIdx;
         const dice = S.diceResults.map((_, i) => i);
-        const idx = (await banditPickTarget(dice, (clone, i) => {
-            applyFrost(clone.currentPlayerPublic(), src, clone.diceResults, i);
-        })) ?? (aiLevel === 'normal' ? randInt(0, S.diceResults.length - 1) : chooseAdeptFrostDieIndex());
+        const idx = (await banditPickTarget(dice, (clone, i) => clone.applyFrostTarget(src, i)))
+            ?? (aiLevel === 'normal' ? randInt(0, S.diceResults.length - 1) : chooseAdeptFrostDieIndex());
         logAi(`${getAiName()} 冰霜：捨棄最適合的骰子 #${idx + 1}(${S.diceResults[idx]})`);
         await sleep(randInt(280, 500));
         targetFrost(idx);
@@ -1664,8 +1668,8 @@ async function aiResolveSelectionModesStep() {
     if (S.chargeSelectionMode) {
         const targets = listSelfAttackHitTargets();
         if (targets.length > 0) {
-            const t = aiLevel === 'normal' ? chooseNormalAttackTarget(targets) : chooseHighestAttackTarget(targets);
-            logAi(`${getAiName()} 充能：強化最高攻擊 ${t.val}`);
+            const t = await chooseUiHitTarget('charge', S.chargeSourceAreaIdx, targets);
+            logAi(`${getAiName()} 充能：強化攻擊 ${t.val}`);
             await sleep(randInt(280, 500));
             useCharge(t.areaIdx, t.hitIdx);
             return true;
@@ -1677,8 +1681,8 @@ async function aiResolveSelectionModesStep() {
     if (S.reproductionSelectionMode) {
         const targets = listSelfAttackHitTargets();
         if (targets.length > 0) {
-            const t = aiLevel === 'normal' ? chooseNormalAttackTarget(targets) : chooseHighestAttackTarget(targets);
-            logAi(`${getAiName()} 再現：複製最高攻擊 ${t.val}`);
+            const t = await chooseUiHitTarget('reproduction', S.reproductionSourceAreaIdx, targets);
+            logAi(`${getAiName()} 再現：複製攻擊 ${t.val}`);
             await sleep(randInt(280, 500));
             targetReproduction(t.areaIdx, t.hitIdx);
             return true;
@@ -1690,8 +1694,8 @@ async function aiResolveSelectionModesStep() {
     if (S.flareSelectionMode) {
         const targets = listSelfAttackHitTargets();
         if (targets.length > 0) {
-            const t = aiLevel === 'normal' ? chooseNormalAttackTarget(targets) : chooseHighestAttackTarget(targets);
-            logAi(`${getAiName()} 閃光：翻倍最高攻擊 ${t.val}`);
+            const t = await chooseUiHitTarget('flare', S.flareSourceAreaIdx, targets);
+            logAi(`${getAiName()} 閃光：翻倍攻擊 ${t.val}`);
             await sleep(randInt(280, 500));
             targetFlare(t.areaIdx, t.hitIdx);
             return true;
@@ -1773,12 +1777,15 @@ async function aiDoPlayPhase() {
 
     /*
      * 專家：把「打幾張、哪幾張、放哪一區」當成完整方案來比較，各模擬數十次。
-     * 準備階段只能出 1 張，方案取第一步就好。
+     * 後手準備階段另用單張開局決策。
      */
     const engine = aiLevel === 'expert' ? await loadAiEngine() : null;
     if (engine) {
-        const plan = engine.banditChoosePlayPlan(makeAiSandbox(engine)) ?? [];
-        const steps = S.inPreparationPhase ? plan.slice(0, 1) : plan;
+        const sandbox = makeAiSandbox(engine);
+        const opening = S.inPreparationPhase ? sandbox.choosePreparationPlay() : null;
+        const steps = S.inPreparationPhase
+            ? (opening ? [{cardId: p.hand[opening.handIdx].id, areaIdx: opening.areaIdx}] : [])
+            : (engine.banditChoosePlayPlan(sandbox) ?? []);
         logAi(`${getAiName()} 出牌：規劃打出 ${steps.length} 張`);
         await sleep(randInt(250, 450));
 
@@ -2809,7 +2816,7 @@ function confirmFate() {
     S.fateSourceAreaIdx = -1;
     S.fateSelectedDiceIndices = [];
     addLog('命運扭轉！骰子已重擲');
-    handleJudging();
+    if (S.currentPhaseIndex === 2) handleJudging();
     render();
 }
 

@@ -6,8 +6,9 @@
  * 現在 CLI 的部分留在 runSimulation.ts，這裡只有純邏輯。
  */
 
-import {banditChooseActivation, banditChoosePlayPlan, banditChooseTarget, enumerateDiceSubsets, type BanditConfig, DEFAULT_BANDIT_CONFIG} from './bandit';
-import {chooseUniform, randInt, rng} from './rng';
+import {banditChooseActivation, banditChoosePlayPlan, banditChooseTarget, evaluateTurnOutcome, enumerateDiceSubsets, type ActivationChoice, type BanditConfig, DEFAULT_BANDIT_CONFIG} from './bandit';
+import {chooseUniform, makeRng, randInt, rng, withRng} from './rng';
+import {forecastDamage, forecastDrainExchange, readDefense} from './attackForecast';
 
 // 與 UI 共用同一份規則型別與純計算（見 src/engine/state.ts）
 import {type GameCard, type PlayerState, createPlayer} from '../engine/state';
@@ -17,11 +18,13 @@ import {
   getDeckDrawCost,
   getEffectiveEffectId,
   getMarketPrice,
+  hasActiveEffect,
+  isMirageActive,
   refillMarket,
   shuffled,
 } from '../engine/deck';
-import {listActivations} from '../engine/activations';
-import {resolveDamagePhase, resolveJudging} from '../engine/resolve';
+import {getActivationMagicCost, listActivations} from '../engine/activations';
+import {incomingDamage, lethalContractArea, resolveDamagePhase, resolveJudging} from '../engine/resolve';
 import {
   applyAmplify,
   applyBarrier,
@@ -50,6 +53,7 @@ import {averageWinningPlayWeight, chooseWinningPlayPurchasePlan, getWinningPlayW
 
 
 export type AttackTarget = {areaIdx: number; hitIdx: number; val: number};
+export type HitEffect = 'charge' | 'flare' | 'reproduction' | 'dodge';
 export type Winner = 0 | 1 | 'draw';
 export type OpeningMode = 'prep' | 'even' | 'staged';
 /*
@@ -59,6 +63,7 @@ export type OpeningMode = 'prep' | 'even' | 'staged';
  */
 export type AiDifficulty = 'normal' | 'adept' | 'expert';
 const ILLUSION_UNCOPYABLE_EFFECT_IDS = new Set<string>(['lucky', 'fate', 'frost']);
+const PAID_ATTACK_EFFECTS = new Set(['charge', 'reproduction', 'flare', 'forest', 'magic_bullet']);
 /*
  * 模擬器內所有亂數都走 sim/rng.ts 的可切換來源，不直接用 rng()。
  * Bandit 的 rollout 會把來源換成固定 seed，才能做到可重現與 Common Random Numbers。
@@ -112,6 +117,27 @@ function clonePlayer(p: PlayerState): PlayerState {
       gold: [...p.turnBaseStats.gold],
     },
   };
+}
+
+// If the biggest dodge already prevents an immediate defeat, a smaller
+// dodge is useful when the resulting Breakthrough buys a winning drain.
+function selectEvasion(me: PlayerState, foe: PlayerState, area: number, targets: AttackTarget[], largest: AttackTarget) {
+  if (me.hp <= 3 || me.breakthroughApplied || !hasActiveEffect(me, 'breakthrough') ||
+      !hasActiveEffect(me, 'soul_snatch') || isMirageActive([me, foe])) return largest;
+  let highestWinningHp = -Infinity, best = largest;
+  const seen = new Set<number>();
+  for (const target of [largest, ...targets]) {
+    if (seen.has(target.val)) continue;
+    seen.add(target.val);
+    const self = clonePlayer(me), enemy = clonePlayer(foe);
+    if (!applyEvasion(self, enemy, area, target.areaIdx, target.hitIdx)) continue;
+    if (!resolveDamagePhase(self, enemy).defeated && self.magic >= getActivationMagicCost('soul_snatch') * enemy.hp &&
+        self.hp > highestWinningHp) {
+      highestWinningHp = self.hp;
+      best = target;
+    }
+  }
+  return best;
 }
 
 export class SimulationGame {
@@ -224,13 +250,17 @@ export class SimulationGame {
    * 牌庫會被重新洗過：剩下有哪些牌是公開資訊（總卡表扣掉看得見的），
    * 但「順序」不是 —— 直接沿用真實順序等於讓 AI 偷看下一張抽到什麼。
    */
-  cloneForRollout(): SimulationGame {
+  cloneForRollout(unknownOpponentCards?: GameCard[]): SimulationGame {
     const clone = new SimulationGame(
       this.initialHp, this.maxTurns, this.openingMode, this.aiDifficulties, true,
     );
-    clone.deck = shuffled(this.deck, rng);
+    clone.deck = shuffled(unknownOpponentCards ?? this.deck, rng);
     clone.market = [...this.market];
     clone.players = [clonePlayer(this.players[0]), clonePlayer(this.players[1])];
+    if (unknownOpponentCards) {
+      const opponent = clone.players[this.opponentIndex()];
+      opponent.hand = clone.deck.splice(0, opponent.hand.length);
+    }
     clone.currentPlayerIndex = this.currentPlayerIndex;
     clone.currentPhaseIndex = this.currentPhaseIndex;
     clone.diceResults = [...this.diceResults];
@@ -250,7 +280,7 @@ export class SimulationGame {
    */
   private runPostPlayTurn(
     activatePhase: (phase: number) => void,
-    {endTurn = false}: {endTurn?: boolean} = {},
+    {endTurn = false, throughDamageOnly = false}: {endTurn?: boolean; throughDamageOnly?: boolean} = {},
   ) {
     if (this.currentPhaseIndex <= 1) {
       this.currentPhaseIndex = 1;
@@ -260,7 +290,7 @@ export class SimulationGame {
     }
     if (this.currentPhaseIndex === 2) { activatePhase(2); this.nextPhase(); }
     if (this.currentPhaseIndex === 3) { activatePhase(3); this.nextPhase(); }
-    if (this.winner !== null) return;
+    if (this.winner !== null || throughDamageOnly) return;
     if (this.currentPhaseIndex === 4) { activatePhase(4); this.nextPhase(); }
     if (this.winner !== null) return;
     if (this.currentPhaseIndex === 5) { activatePhase(5); this.nextPhase(); }
@@ -283,6 +313,25 @@ export class SimulationGame {
     this.playCard(handIdx, areaIdx);
   }
 
+  // 已出牌的沙盤。每回合重設亂數，避免兩個方案因前一回合的抽樣次數不同而失去配對。
+  trialCrisisResult(seat: 0 | 1, seed: number) {
+    let endedNow = false;
+    for (let turn = 0; turn <= 10 && this.winner === null; turn++) {
+      withRng(makeRng(seed ^ Math.imul(turn + 1, 0x9e3779b1)), () => {
+        if (turn > 0) {
+          this.turnCount++;
+          if (turn === 1 && incomingDamage(this.opponent(), 0) >= this.currentPlayer().hp) {
+            withRng(makeRng(seed ^ 0x510b2817), () => this.chooseDefensiveReply());
+          } else this.aiPlayPhase();
+        }
+        this.runPostPlayTurn(phase => this.aiActivationLoop(phase), {endTurn: true});
+        if (turn === 0) endedNow = this.winner !== null;
+      });
+    }
+    const score = this.winner === null || this.winner === 'draw' ? 0.5 : Number(this.winner === seat);
+    return {endedNow, score};
+  }
+
   handleJudgingPublic() {
     this.handleJudging();
   }
@@ -298,6 +347,75 @@ export class SimulationGame {
 
   availableActivationsPublic() {
     return this.availableActivations();
+  }
+
+  competingManaAttacks(phase: number, current: {effectId: string; areaIdx: number}[]) {
+    if (phase < 3 || phase > 5 || !current.some(a => getActivationMagicCost(a.effectId) > 0)) return [];
+    const p = this.currentPlayer();
+    if (!p.activeAreaEffects.some((_, i) => PAID_ATTACK_EFFECTS.has(getEffectiveEffectId(p, i)))) return [];
+    const attacks = (phase === 5 ? current : this.availableActivations(5)).filter(a => PAID_ATTACK_EFFECTS.has(a.effectId));
+    return attacks.filter(attack => current.some(a =>
+      getActivationMagicCost(a.effectId) > 0 && (a.areaIdx !== attack.areaIdx || a.effectId !== attack.effectId)));
+  }
+
+  // On a sandbox only. A reserved attack skips spending until phase 5 and
+  // takes the specified legal action first. The live game reconsiders at each phase.
+  trialThroughEnemyDefense(now: ActivationChoice, reserve: Exclude<ActivationChoice, 'STOP'> | null, replySeed: number) {
+    const actor = this.currentPlayerIndex;
+    const start = this.currentPhaseIndex;
+    const use = (choice: Exclude<ActivationChoice, 'STOP'>) => this.availableActivations()
+      .find(a => a.areaIdx === choice.areaIdx && a.effectId === choice.effectId)?.run();
+    this.runPostPlayTurn(phase => {
+      if (reserve && phase < 5) return;
+      if (reserve && phase === 5) use(reserve);
+      else if (phase === start) {
+        if (now === 'STOP') return;
+        use(now);
+      }
+      if (this.winner === null) this.aiActivationLoop(phase);
+    }, {endTurn: true});
+    if (this.winner === actor) return 'win';
+    if (this.winner !== null) return 'loss';
+    // If even zero defense survives, the queued attack cannot win this exchange.
+    if (incomingDamage(this.opponent(), 0) < this.currentPlayer().hp) return 'alive';
+    withRng(makeRng(replySeed ^ 0x510b2817), () => this.chooseDefensiveReply());
+    withRng(makeRng(replySeed), () => this.runPostPlayTurn(phase => this.aiActivationLoop(phase), {throughDamageOnly: true}));
+    return this.winner === actor ? 'win' : 'alive';
+  }
+
+  // Compare the usual play with a small sample of single-card layouts that
+  // keep more dice. Select the layout before drawing the actual reply dice.
+  private chooseDefensiveReply() {
+    const hand = this.currentPlayer().hand;
+    if (!hand.length) { this.aiPlayPhase(); return; }
+    const ordinary = this.cloneForRollout();
+    ordinary.aiPlayPhase();
+    const layouts = [ordinary];
+    const singles = hand.flatMap((_, i) => [0, 1, 2].map(area => ({i, area})));
+    for (const step of shuffled(singles, rng).slice(0, 3)) {
+      const candidate = this.cloneForRollout();
+      candidate.playCard(step.i, step.area);
+      candidate.currentPhaseIndex = 1;
+      layouts.push(candidate);
+    }
+    const base = Math.floor(rng() * 1e9);
+    let best = ordinary, bestLives = -1, bestHp = -1;
+    for (const layout of layouts) {
+      let lives = 0, hp = 0;
+      for (let i = 0; i < 3; i++) {
+        const remaining = withRng(makeRng(base + i), () => {
+          const test = layout.cloneForRollout();
+          test.runPostPlayTurn(phase => test.aiActivationLoop(phase), {throughDamageOnly: true});
+          return test.currentPlayer().hp;
+        });
+        if (remaining > 0) { lives++; hp += remaining; }
+      }
+      if (lives > bestLives || (lives === bestLives && hp > bestHp)) {
+        best = layout; bestLives = lives; bestHp = hp;
+      }
+    }
+    this.players[this.currentPlayerIndex] = best.currentPlayer();
+    this.currentPhaseIndex = 1;
   }
 
   run(): {winner: Winner; turns: number} {
@@ -324,10 +442,57 @@ export class SimulationGame {
   private preparationPhase() {
     this.currentPlayerIndex = 1;
     this.currentPhaseIndex = 0;
-    this.playRandomCardsForCurrentPlayer(1);
+    if (this.currentAiDifficulty() === 'expert') {
+      const choice = this.choosePreparationPlay();
+      if (choice) this.playCard(choice.handIdx, choice.areaIdx);
+    } else {
+      this.playRandomCardsForCurrentPlayer(1);
+    }
     this.currentPlayer().cardsPlayedThisTurn = 0;
     this.currentPlayerIndex = 0;
     this.currentPhaseIndex = 0;
+  }
+
+  // 後手只放一張。用公開資訊抽樣先手起手牌，再讓雙方各試打一回合。
+  choosePreparationPlay() {
+    const hand = this.currentPlayer().hand;
+    if (!hand.length) return null;
+    const choices = hand.flatMap((_, handIdx) => [0, 1, 2].map(areaIdx => ({handIdx, areaIdx, score: 0})));
+    const hiddenCount = this.players[0].hand.length;
+    const unknown = [...this.players[0].hand, ...this.deck].sort((a, b) => a.effectId.localeCompare(b.effectId));
+    const base = Math.floor(rng() * 1e9);
+    for (let sample = 0; sample < 20; sample++) {
+      const random = makeRng(base + sample);
+      const cards = shuffled(unknown, random);
+      const turnSeeds = [random(), random()].map(x => Math.floor(x * 2 ** 32));
+      for (const choice of choices) {
+        const clone = withRng(makeRng(base + sample), () => this.cloneForRollout());
+        clone.players[0].hand = cards.slice(0, hiddenCount);
+        clone.deck = cards.slice(hiddenCount);
+        clone.playCard(choice.handIdx, choice.areaIdx);
+        clone.currentPlayer().cardsPlayedThisTurn = 0;
+        clone.currentPlayerIndex = 0;
+        beginTurnState(clone);
+        for (const seed of turnSeeds) {
+          if (clone.winner !== null) break;
+          withRng(makeRng(seed), () => {
+            clone.aiPlayPhase();
+            clone.runPostPlayTurn(phase => clone.aiActivationLoop(phase), {endTurn: true});
+          });
+        }
+        if (clone.winner !== null) {
+          choice.score += Number(clone.winner === 1);
+        } else {
+          const [opponent, me] = clone.players;
+          const threat = Math.min(opponent.hp, evaluateTurnOutcome(clone, 1).offense);
+          const margin = me.hp - opponent.hp + threat + 0.5 * (me.hand.length - opponent.hand.length);
+          // 限制單次極端好骰對平均分數的影響。
+          choice.score += 1 / (1 + Math.exp(-margin / 5));
+        }
+      }
+    }
+    const {handIdx, areaIdx} = choices.reduce((best, choice) => choice.score > best.score ? choice : best);
+    return {handIdx, areaIdx};
   }
 
   private stagedOpeningPhase() {
@@ -645,6 +810,17 @@ export class SimulationGame {
     for (let i = 0; i < 200 && this.winner === null; i++) {
       const acts = this.availableActivations();
       if (acts.length === 0) return;
+      if (this.isRolloutSandbox && this.currentAiDifficulty() === 'expert') {
+        if (phase === 3) {
+          const rescue = this.rescueFromLethalDamage(acts);
+          if (rescue === 'finisher') return;
+          if (rescue === 'saved') continue;
+        }
+        if (phase === 4 && this.currentPlayer().magic >= 3 * this.opponent().hp) {
+          const finisher = acts.find(a => a.effectId === 'soul_snatch');
+          if (finisher) { finisher.run(); continue; }
+        }
+      }
       if (this.usesAdeptHeuristics()) {
         const scored = acts
           .map(act => ({act, score: this.scoreActivationForAdept(act.effectId) + rng() * 0.1}))
@@ -658,13 +834,67 @@ export class SimulationGame {
     }
   }
 
+  private rescueFromLethalDamage(acts: Array<{effectId: string; areaIdx: number; run: () => void}>) {
+    const me = this.currentPlayer(), foe = this.opponent();
+    if ((this.currentPlayerIndex === 0 && this.firstPlayerFirstTurn) ||
+        incomingDamage(foe, me.defense) < me.hp || lethalContractArea(me) >= 0 ||
+        incomingDamage(foe, Infinity) >= me.hp) return;
+
+    // 各區屏障與疾閃各試一次，可重複的護盾只需保留一個來源。
+    const options = acts.filter((a, i) => a.effectId !== 'shield' ||
+      i === acts.findIndex(other => other.effectId === 'shield'));
+    const path: typeof options = [];
+    let best: {actions: typeof options; win: boolean; magic: number; hp: number} | null = null;
+    const soul = hasActiveEffect(me, 'soul_snatch') && !isMirageActive(this.players);
+    function search(p: PlayerState, opp: PlayerState, start: number) {
+      const hp = p.hp - incomingDamage(opp, p.defense);
+      if (hp > 0) {
+        // 受擊後突破可能補魔，沿用正式結算確認此路線能否奪魂收尾。
+        let win = false;
+        if (soul) {
+          const after = clonePlayer(p);
+          resolveDamagePhase(after, clonePlayer(opp));
+          win = after.magic >= 3 * opp.hp;
+        }
+        if (!best || (win !== best.win ? win : p.magic > best.magic || (p.magic === best.magic && hp > best.hp))) {
+          best = {actions: [...path], win, magic: p.magic, hp};
+        }
+        return;
+      }
+      for (let i = start; i < options.length; i++) {
+        const action = options[i];
+        const next = clonePlayer(p);
+        let enemy = opp, applied = false;
+        if (action.effectId === 'shield') applied = applyShield(next);
+        else if (action.effectId === 'barrier') applied = applyBarrier(next, action.areaIdx);
+        else if (action.effectId === 'dodge') {
+          const hits = opp.attackQueue.flatMap((zone, areaIdx) => zone.map((val, hitIdx) => ({val, areaIdx, hitIdx}))).filter(h => h.val > 0);
+          if (hits.length) {
+            const largest = hits.reduce((a, b) => a.val >= b.val ? a : b);
+            const hit = selectEvasion(p, opp, action.areaIdx, hits, largest);
+            enemy = clonePlayer(opp);
+            applied = applyEvasion(next, enemy, action.areaIdx, hit.areaIdx, hit.hitIdx);
+          }
+        }
+        if (!applied) continue;
+        path.push(action);
+        search(next, enemy, action.effectId === 'shield' ? i : i + 1);
+        path.pop();
+      }
+    }
+    search(me, foe, 0);
+    if (!best) return;
+    for (const action of best.actions) action.run();
+    return best.win ? 'finisher' : 'saved';
+  }
+
   /*
    * 可發動效果的條件表與 UI 共用（見 src/engine/activations.ts）。
    * 這裡以前是一份和 UI 幾乎一字不差的 90 行 if 串 —— 兩份手抄的規則沒有任何
    * 機制保證同步，而 AI 正是靠這個模擬器判斷「這樣打值不值得」。
    * label 沿用 effectId，因為模擬器的評分是直接比對 id。
    */
-  private availableActivations(): Array<{effectId: string; areaIdx: number; label: string; run: () => void}> {
+  private availableActivations(phase = this.currentPhaseIndex): Array<{effectId: string; areaIdx: number; label: string; run: () => void}> {
     const p = this.currentPlayer();
     const opp = this.opponent();
     const runners: Record<string, (areaIdx: number) => void> = {
@@ -687,7 +917,7 @@ export class SimulationGame {
     };
 
     return listActivations({
-      phaseIndex: this.currentPhaseIndex,
+      phaseIndex: phase,
       player: p,
       opponent: opp,
       diceCount: this.diceResults.length,
@@ -717,10 +947,7 @@ export class SimulationGame {
       indices = banditChooseTarget(
         this,
         enumerateDiceSubsets(this.diceResults.length),
-        (clone, subset) => {
-          applyFate(clone.currentPlayer(), areaIdx, clone.diceResults, subset, rng);
-          if (clone.currentPhaseIndex === 2) clone.handleJudgingPublic();
-        },
+        (clone, subset) => clone.applyFateTarget(areaIdx, subset),
         this.currentBanditConfig().targetBudget,
         this.currentBanditConfig().fateLadder,
       );
@@ -733,8 +960,16 @@ export class SimulationGame {
       shuffleInPlace(indices);
       indices = indices.slice(0, k);
     }
-    applyFate(p, areaIdx, this.diceResults, indices, rng);
-    if (this.currentPhaseIndex === 2) this.handleJudging();
+    this.applyFateTarget(areaIdx, indices);
+  }
+
+  applyFateTarget(areaIdx: number, indices: number[]) {
+    if (applyFate(this.currentPlayer(), areaIdx, this.diceResults, indices, rng) &&
+        this.currentPhaseIndex === 2) this.handleJudging();
+  }
+
+  applyFrostTarget(areaIdx: number, dieIdx: number) {
+    applyFrost(this.currentPlayer(), areaIdx, this.diceResults, dieIdx, rng);
   }
 
   private useFrost(areaIdx: number) {
@@ -744,13 +979,13 @@ export class SimulationGame {
       ? banditChooseTarget(
           this,
           this.diceResults.map((_, i) => i),
-          (clone, i) => applyFrost(clone.currentPlayer(), areaIdx, clone.diceResults, i, rng),
+          (clone, i) => clone.applyFrostTarget(areaIdx, i),
           this.currentBanditConfig().targetBudget,
         )
       : this.usesAdeptHeuristics()
         ? this.chooseAdeptFrostDieIndex()
         : randInt(0, this.diceResults.length - 1);
-    applyFrost(p, areaIdx, this.diceResults, dieIdx, rng);
+    this.applyFrostTarget(areaIdx, dieIdx);
   }
 
   private useMagicLuck(areaIdx: number) {
@@ -785,14 +1020,53 @@ export class SimulationGame {
     this.handleJudging();
   }
 
+  chooseHitTarget(effect: HitEffect, source: number, targets: AttackTarget[]): AttackTarget {
+    if (!this.usesAdeptHeuristics()) return chooseAiWeightedAttackTarget(targets);
+    const largest = chooseHighestAttackTarget(targets);
+    if (this.currentAiDifficulty() !== 'expert' || targets.every(t => t.val === largest.val)) return largest;
+    const me = this.currentPlayer(), foe = this.opponent();
+    if (effect === 'dodge') return selectEvasion(me, foe, source, targets, largest);
+    const thrusts = [0, 1, 2].filter(i => getEffectiveEffectId(me, i) === 'thrust' && !me.thrustUsedIndices.includes(i));
+    const tops = foe.activeAreaEffects.map(card => card?.effectId);
+    const counter = foe.hp > 3 && tops.includes('breakthrough') && tops.includes('soul_snatch') &&
+      !tops.includes('mirage') && !hasActiveEffect(me, 'mirage');
+    if (!thrusts.length && !counter && (effect === 'reproduction' || !tops.includes('dodge'))) return largest;
+
+    const seat = this.opponentIndex(), defense = readDefense(foe, seat);
+    const apply = {charge: applyCharge, reproduction: applyReproduction, flare: applyFlare}[effect];
+    let best = largest, bestExchange = -Infinity, bestDamage = -Infinity;
+    const seen = new Set<number>();
+    for (const target of [largest, ...targets]) {
+      if (seen.has(target.val)) continue;
+      seen.add(target.val);
+      const p = clonePlayer(me);
+      if (!apply(p, source, target.areaIdx, target.hitIdx)) continue;
+      p.attackQueue = p.currentAttacks;
+      p.piercingQueue = p.piercingAttacks;
+      const consider = () => {
+        const exchange = counter ? forecastDrainExchange(p, foe, seat) : 0;
+        const damage = forecastDamage(p, defense);
+        if (exchange > bestExchange || (exchange === bestExchange && damage > bestDamage)) {
+          best = target;
+          bestExchange = exchange;
+          bestDamage = damage;
+        }
+      };
+      consider();
+      for (const area of thrusts) {
+        if (!applyThrust(p, area)) break;
+        consider();
+      }
+    }
+    return best;
+  }
+
   private useEvasion(areaIdx: number) {
     const p = this.currentPlayer();
     const opp = this.opponent();
     const targets = this.listOpponentDodgeTargets();
     if (p.magic < 3 || targets.length === 0) return;
-    const target = this.usesAdeptHeuristics()
-      ? chooseHighestAttackTarget(targets)
-      : chooseAiWeightedAttackTarget(targets);
+    const target = this.chooseHitTarget('dodge', areaIdx, targets);
     applyEvasion(p, opp, areaIdx, target.areaIdx, target.hitIdx);
   }
 
@@ -825,9 +1099,7 @@ export class SimulationGame {
     if (p.chargeUsedIndices.includes(areaIdx) || p.magic < 2) return;
     const targets = this.listSelfAttackTargets();
     if (targets.length === 0) return;
-    const target = this.usesAdeptHeuristics()
-      ? chooseHighestAttackTarget(targets)
-      : chooseAiWeightedAttackTarget(targets);
+    const target = this.chooseHitTarget('charge', areaIdx, targets);
     applyCharge(p, areaIdx, target.areaIdx, target.hitIdx);
   }
 
@@ -836,9 +1108,7 @@ export class SimulationGame {
     if (p.reproductionUsedIndices.includes(areaIdx) || p.magic < 2) return;
     const targets = this.listSelfAttackTargets();
     if (targets.length === 0) return;
-    const target = this.usesAdeptHeuristics()
-      ? chooseHighestAttackTarget(targets)
-      : chooseAiWeightedAttackTarget(targets);
+    const target = this.chooseHitTarget('reproduction', areaIdx, targets);
     applyReproduction(p, areaIdx, target.areaIdx, target.hitIdx);
   }
 
@@ -847,9 +1117,7 @@ export class SimulationGame {
     if (p.flareUsedIndices.includes(areaIdx) || p.magic < 3) return;
     const targets = this.listSelfAttackTargets();
     if (targets.length === 0) return;
-    const target = this.usesAdeptHeuristics()
-      ? chooseHighestAttackTarget(targets)
-      : chooseAiWeightedAttackTarget(targets);
+    const target = this.chooseHitTarget('flare', areaIdx, targets);
     applyFlare(p, areaIdx, target.areaIdx, target.hitIdx);
   }
 
